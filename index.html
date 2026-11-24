@@ -361,7 +361,7 @@
       <div class="field-group"><label class="field-label">Email *</label><input type="email" id="uEmail" class="field-input field-input-sm" placeholder="email@plesseneye.com"></div>
     </div>
     <div class="grid2">
-      <div class="field-group">
+      <div class="field-group" id="uPassGroup">
         <label class="field-label">Password *</label>
         <input type="password" id="uPass" class="field-input field-input-sm">
         <div class="field-hint" id="passHint">Required for new users</div>
@@ -373,9 +373,12 @@
           <option value="viewer">Viewer (read-only)</option>
           <option value="admin">Admin</option>
           <option value="superuser" id="uRoleSuperuserOpt">Superuser</option>
+          <option value="generic" id="uRoleGenericOpt" style="display:none">Shared device (generic)</option>
         </select>
       </div>
     </div>
+    <!-- Password (existing users): own account → reset email; others → how-to -->
+    <div id="uPwPanel" class="hidden" style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:10px;padding:12px 14px;margin:2px 0 14px;font-size:13px;color:#334155;line-height:1.55"></div>
     <div class="section-label">System Access</div>
     <div class="field-hint" style="margin:-4px 0 10px">Location-based systems are set per location. A person only sees the locations where they have Viewer or Editor access.</div>
     <div id="systemAccessFields"><div style="font-size:13px;color:#94a3b8">Loading systems...</div></div>
@@ -647,7 +650,7 @@ import { portalAuth, portalDb, loadConfig,
   from '/crypto.js';
 import { signInWithEmailAndPassword, signOut, onAuthStateChanged,
          updatePassword, EmailAuthProvider, reauthenticateWithCredential,
-         createUserWithEmailAndPassword }
+         createUserWithEmailAndPassword, sendPasswordResetEmail }
   from 'https://www.gstatic.com/firebasejs/10.7.1/firebase-auth.js';
 import { doc, getDoc, setDoc, getDocs, collection,
          updateDoc, deleteDoc, query, orderBy, writeBatch,
@@ -703,6 +706,7 @@ const locByCode = code => loadedLocations.find(l => l.code === code);
 const G = window;
 G.doLogin=doLogin; G.doSignOut=doSignOut; G.toggleGear=toggleGear;
 G.openChangePw=openChangePw; G.closeChangePw=closeChangePw; G.doChangePw=doChangePw;
+G.sendOwnPasswordReset=sendOwnPasswordReset;
 G.openUserMgmt=openUserMgmt; G.closeUserMgmt=closeUserMgmt;
 G.openUserForm=openUserForm; G.closeUserForm=closeUserForm;
 G.saveUser=saveUser; G.editUser=editUser; G.deleteUser=deleteUser; G.toggleUserActive=toggleUserActive;
@@ -1018,7 +1022,10 @@ async function doChangePw() {
     showEl("pwOk"); setTimeout(closeChangePw,2000);
   } catch(e) {
     showEl("pwErr");
-    document.getElementById("pwErr").textContent=e.code==="auth/wrong-password"?"Current password incorrect.":e.message;
+    document.getElementById("pwErr").textContent=
+      (e.code==="auth/wrong-password"||e.code==="auth/invalid-credential")?"Current password incorrect.":
+      e.code==="auth/too-many-requests"?"Too many attempts — wait a few minutes and try again.":
+      e.code==="auth/password-does-not-meet-requirements"?"The new password doesn't meet the password rules.":e.message;
   }
 }
 
@@ -1059,8 +1066,8 @@ function renderUsersTable() {
       return `<span class="access-dot" style="background:${col}" title="${s.label}: ${a}"></span>`;
     }).join(`<span style="display:inline-block;width:6px"></span>`);
     return `<tr>
-      <td style="font-weight:600">${u.displayName||"—"}</td>
-      <td style="font-family:'DM Mono',monospace;font-size:11px">${u.email}</td>
+      <td style="font-weight:600">${esc(u.displayName||"—")}</td>
+      <td style="font-family:'DM Mono',monospace;font-size:11px">${esc(u.email)}</td>
       <td><span class="role-pill ${rp[u.role]||"role-staff"}">${u.role}</span></td>
       <td><div class="access-dots">${dots}</div></td>
       <td><span style="font-size:11px;font-weight:700;padding:2px 8px;border-radius:5px;${u.active?"background:#dcfce7;color:#166534":"background:#fee2e2;color:#991b1b"}">${u.active?"Active":"Inactive"}</span></td>
@@ -1133,6 +1140,8 @@ function openUserForm(uid) {
     ["uName","uEmail","uPass"].forEach(id=>document.getElementById(id).value="");
     document.getElementById("uRole").value="staff";
     document.getElementById("passHint").textContent="Required for new users";
+    showEl("uPassGroup"); hideEl("uPwPanel");
+    lockGenericRole(false);
     document.getElementById("systemAccessFields").innerHTML=buildAccessFields({});
   }
   hideEl("userFormErr"); showEl("userFormModal");
@@ -1154,11 +1163,97 @@ function editUser(uid) {
   document.getElementById("userFormSaveBtn").textContent="Save Changes";
   document.getElementById("uName").value=u.displayName||"";
   document.getElementById("uEmail").value=u.email;
+  // Passwords of existing people can't be set from here (Firebase only lets a
+  // person change their own) — the box is hidden and replaced by renderPwPanel.
   document.getElementById("uPass").value="";
+  hideEl("uPassGroup");
+  renderPwPanel(u);
+  lockGenericRole(u.role==="generic");
   document.getElementById("uRole").value=u.role||"staff";
-  document.getElementById("passHint").textContent="Leave blank to keep current password";
   document.getElementById("systemAccessFields").innerHTML=buildAccessFields(u.access||{});
   hideEl("userFormErr"); showEl("userFormModal");
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// PASSWORD PANEL (Edit User) — own account: reset email. Someone else:
+// superusers get the delete-and-re-add steps; admins are told a superuser must
+// do it. Admins never open superuser records, so they never see those steps.
+// ════════════════════════════════════════════════════════════════════════════
+// Shared-device accounts keep role "generic" — it isn't a choice in the list,
+// so the role is shown locked instead of silently becoming "" on save.
+function lockGenericRole(isGeneric) {
+  const sel = document.getElementById("uRole"), opt = document.getElementById("uRoleGenericOpt");
+  if (opt) opt.style.display = isGeneric ? "" : "none";
+  sel.disabled = !!isGeneric;
+  sel.title = isGeneric ? "Shared-device accounts are managed in System Manager" : "";
+}
+const ACCESS_WORD = { editor:'Editor', viewer:'Viewer', admin:'Editor', staff:'Viewer' };
+function accessSummary(u) {
+  const acc = u.access || {}, out = [];
+  for (const s of loadedSystems) {
+    const v = acc[s.key];
+    if (!v || v === 'none') continue;
+    if (typeof v === 'object') {
+      const parts = Object.entries(v).filter(([,lvl]) => lvl && lvl !== 'none')
+        .map(([loc,lvl]) => `${loc} ${ACCESS_WORD[lvl] || lvl}`);
+      if (parts.length) out.push(`${s.label}: ${parts.join(', ')}`);
+    } else out.push(`${s.label}: ${ACCESS_WORD[v] || v}`);
+  }
+  return out;
+}
+function renderPwPanel(u) {
+  const el = document.getElementById("uPwPanel");
+  const own = u.id === currentUser?.uid;
+  const isSuper = currentProfile?.role === "superuser";
+  const acc = accessSummary(u);
+  const accHtml = acc.length
+    ? `<ul style="margin:4px 0 0 18px;padding:0">${acc.map(a=>`<li>${esc(a)}</li>`).join("")}</ul>`
+    : `<div style="color:#64748b">No system access.</div>`;
+  const title = t => `<div style="font-weight:700;color:#0f172a;margin-bottom:4px">${t}</div>`;
+  if (own) {
+    el.innerHTML = title("Your password") +
+      `<div>We'll email a link to <strong>${esc(u.email)}</strong> to set a new password. You can also use Change Password in the gear menu.</div>
+       <button type="button" class="btn btn-ghost btn-sm" id="pwResetBtn" style="margin-top:8px" onclick="sendOwnPasswordReset()">Send password reset email</button>
+       <div id="pwResetMsg" class="field-hint" style="margin-top:6px"></div>`;
+  } else if (!isSuper) {
+    el.innerHTML = title("Changing this person's password") +
+      `<div>A superuser must change this person's password. Ask a superuser and give them this person's name and email:
+       <strong>${esc(u.displayName || "")}</strong> (${esc(u.email)}).</div>
+       <div style="margin-top:8px;font-weight:600">Their current access</div>${accHtml}`;
+  } else {
+    const pid = auth.app?.options?.projectId || "";
+    const consoleUrl = pid ? `https://console.firebase.google.com/project/${encodeURIComponent(pid)}/authentication/users` : "";
+    const consoleLink = consoleUrl ? `<a href="${consoleUrl}" target="_blank" rel="noopener" style="color:#1d4ed8;font-weight:600">Firebase console → Authentication → Users</a>` : "Firebase console → plessen-auth → Authentication → Users";
+    const generic = u.role === "generic";
+    el.innerHTML = title(generic ? "Changing this shared-device password" : "Changing this person's password") +
+      `<div style="margin-bottom:6px">Firebase only lets people change their own password, so it's done by re-creating the login:</div>
+       <ol style="margin:0 0 0 18px;padding:0">
+         <li>Note their access (listed below) — you'll set it again.</li>
+         <li>Close this form and <strong>Delete</strong> them in the user list (type the email to confirm).</li>
+         <li>In the ${consoleLink}, delete the login for <strong>${esc(u.email)}</strong>.</li>
+         ${generic
+           ? `<li>Gear → System Manager → edit the system → enter the new <strong>Shared Staff Password</strong> → Save. The shared account is re-created with it.</li>`
+           : `<li><strong>Add User</strong> with the same email, the new password and the access below.</li>
+              <li>Give them the password and ask them to change it (gear → Change Password).</li>`}
+       </ol>
+       <div style="margin-top:8px;font-weight:600">Their current access</div>${accHtml}`;
+  }
+  showEl("uPwPanel");
+}
+async function sendOwnPasswordReset() {
+  const btn = document.getElementById("pwResetBtn"), msg = document.getElementById("pwResetMsg");
+  if (!currentUser?.email) return;
+  btn.disabled = true; msg.style.color = ""; msg.textContent = "Sending…";
+  try {
+    await sendPasswordResetEmail(auth, currentUser.email);
+    logActivity('account', 'password_reset_sent', { target: currentUser.email });
+    msg.style.color = "#166534";
+    msg.textContent = `Sent. Check ${currentUser.email} (and the spam folder) for the link.`;
+  } catch (e) {
+    msg.style.color = "#dc2626";
+    msg.textContent = "Couldn't send: " + (e.code || e.message);
+    btn.disabled = false;
+  }
 }
 
 // Active/Inactive — reversible. Every sub-system watches the profile LIVE, so
@@ -1370,7 +1465,9 @@ async function saveUser() {
   const name=document.getElementById("uName").value.trim();
   const email=document.getElementById("uEmail").value.trim();
   const pass=document.getElementById("uPass").value;
-  const role=document.getElementById("uRole").value;
+  let role=document.getElementById("uRole").value;
+  // Defense in depth: an existing shared-device account always stays generic.
+  if (uid && allUsers.find(x=>x.id===uid)?.role==="generic") role="generic";
   hideEl("userFormErr");
   if (!name||!email) { showEl("userFormErr"); document.getElementById("userFormErr").textContent="Name and email required."; return; }
   if (!uid&&!pass)   { showEl("userFormErr"); document.getElementById("userFormErr").textContent="Password required for new users."; return; }

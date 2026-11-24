@@ -93,7 +93,10 @@ window._portalSignOut=async function(){
 // location's admin account, viewer → its tech account. Changing access, or
 // removing a location, takes effect within seconds while the app is open.
 var profileUnsub=null, locationsCache=null, lastProfile=null, currentLoc=null, applySeq=0;
-async function getLocations(){ if(!locationsCache) locationsCache=await loadLocations(); return locationsCache; }
+async function getLocations(){
+  if(!locationsCache){ locationsCache=await loadLocations(); window._invLocations=locationsCache; }
+  return locationsCache;
+}
 
 function applyProfile(profile){
   lastProfile=profile;
@@ -2220,8 +2223,8 @@ tr.eu td{background:#fff1f1}tr.ee td{background:#fee2e2}tr.es td{background:#fff
                 <option value="in_use">In use / being administered</option>
                 <option value="expired">Expired</option>
                 <option value="contaminated">Contaminated / non-sterile</option>
-                <option value="shared_stt">Shared with STT</option>
-                <option value="shared_oog">Shared with OOG</option>
+                <!-- "Shared with <other location>" options are added by refreshShareReasons() -->
+                <option value="shared_oog" id="tx-rem-oog">Shared with OOG</option>
                 <option value="damaged">Damaged / compromised</option>
                 <option value="recalled">Product recall</option>
                 <option value="other_remove">Other (describe in notes)</option>
@@ -2430,7 +2433,24 @@ const REMOVAL_REASONS = {
   shared_stt:'Shared with STT', shared_oog:'Shared with OOG',
   damaged:'Damaged / compromised', recalled:'Product recall', other_remove:'Other'
 };
-const SHARED_REASONS = new Set(['shared_stt','shared_oog']);
+// "Shared with …" reasons. One per OTHER location in the portal's Locations
+// registry (your own is never listed) + OOG. Codes are shared_<code>, so past
+// "shared_stt" records keep their meaning.
+function isSharedReason(code){ return typeof code==='string' && code.indexOf('shared_')===0; }
+function refreshShareReasons(){
+  const sel=document.getElementById('tx-rem-reason'); if(!sel) return;
+  const here=(window._invLoc||'').toUpperCase();
+  const locs=(window._invLocations&&window._invLocations.length?window._invLocations:[{code:'STX',enabled:true},{code:'STT',enabled:true}])
+    .filter(l=>l&&l.code&&l.enabled!==false&&String(l.code).toUpperCase()!==here&&String(l.code).toUpperCase()!=='OOG'); // OOG has its own fixed option
+  sel.querySelectorAll('option[data-share-loc]').forEach(o=>o.remove());
+  const before=document.getElementById('tx-rem-oog');
+  locs.forEach(l=>{
+    const code='shared_'+String(l.code).toLowerCase(), label='Shared with '+String(l.code).toUpperCase();
+    REMOVAL_REASONS[code]=label;
+    const o=document.createElement('option'); o.value=code; o.textContent=label; o.setAttribute('data-share-loc','1');
+    sel.insertBefore(o,before);
+  });
+}
 
 // ═══ STATE ═══
 // Arrays pre-initialized above Firebase block - just alias them
@@ -2908,7 +2928,7 @@ function handleBarcodeScan(code){
 
   // FIX 5: Always clear search/scanLive before acting on new scan
   const si=document.getElementById('searchInput');
-  if(si){si.value='';Data&&Data.setSearch&&Data.setSearch('');}
+  if(si){si.value='';window.Data&&Data.setSearch&&Data.setSearch('');}
 
   // Find item by exact SKU match first, then partial
   const exactMatches=inventory.filter(r=>getSkus(r).some(s=>s.toLowerCase()===code.toLowerCase()));
@@ -3171,6 +3191,7 @@ function confirmDel(){if(deleteId){const r=inventory.find(x=>x.id===deleteId);if
 
 // ═══ TRANSACTION MODAL ═══
 function openTxModal(prefilledSku){
+  refreshShareReasons();
   txMode='add';txSelectedItem=null;txSearchTerm=prefilledSku||'';txPathBSku='';txNewSkus=[];
   document.getElementById('txModal').classList.add('open');
   if(currentRole==='tech'){
@@ -3496,6 +3517,7 @@ function txRemSelect(item){
   document.getElementById('tx-rem-confirm-name').textContent=item.item;
   document.getElementById('tx-rem-confirm-meta').innerHTML=(item.category||'—')+' · Current qty: <strong>'+tq+'</strong>';
   document.getElementById('tx-rem-form').style.display='';
+  refreshShareReasons();
   document.getElementById('tx-rem-reason').value='';
   document.getElementById('tx-rem-shared-wrap').style.display='none';
   document.getElementById('tx-rem-qty').value='1';
@@ -3515,7 +3537,7 @@ function txPopulateRemLots(item){
 }
 function txRemReasonChange(){
   const r=document.getElementById('tx-rem-reason').value;
-  document.getElementById('tx-rem-shared-wrap').style.display=SHARED_REASONS.has(r)?'':'none';
+  document.getElementById('tx-rem-shared-wrap').style.display=isSharedReason(r)?'':'none';
 }
 function txRemClear(){
   txSelectedItem=null;
@@ -3545,7 +3567,7 @@ function txSaveRemove(){
   if(!reasonCode){showToast('Removal reason is required','error');document.getElementById('tx-rem-reason').focus();return;}
   if(qty<=0){showToast('Quantity must be > 0','error');return;}
   const reasonLabel=REMOVAL_REASONS[reasonCode]||reasonCode;
-  const shared=SHARED_REASONS.has(reasonCode)?(document.getElementById('tx-rem-shared')||{}).value||'':'';
+  const shared=isSharedReason(reasonCode)?(document.getElementById('tx-rem-shared')||{}).value||'':'';
   const noteParts=['Reason: '+reasonLabel,shared?'Shared with: '+shared:'',notes].filter(Boolean);
   const idx=inventory.findIndex(r=>r.id===txSelectedItem.id);
   if(idx<0){showToast('Item not found','error');return;}
